@@ -6,6 +6,7 @@ client, same model, same max_tokens. Only the *context* changes.
 Providers (LLM_PROVIDER in .env):
   anthropic  - Anthropic Messages API (ANTHROPIC_API_KEY, optional ANTHROPIC_BASE_URL)
   bedrock    - AWS Bedrock Converse (AWS_BEARER_TOKEN_BEDROCK or normal AWS creds, AWS_REGION)
+  gemini     - Google AI Studio Gemini API (GEMINI_API_KEY or GOOGLE_API_KEY, optional GEMINI_BASE_URL)
   openai     - any OpenAI-compatible endpoint (OPENAI_API_KEY, optional OPENAI_BASE_URL)
   claude-cli - local `claude -p` (instructor dry runs; slow, no exact token counts)
   codex-cli  - local `codex exec` (instructor dry runs; slow, no exact token counts)
@@ -20,6 +21,7 @@ import re
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Callable, Iterator
@@ -212,6 +214,40 @@ def _codex_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[s
     return text, approx_tokens(full), approx_tokens(text)
 
 
+def _gemini(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
+    base = os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com").rstrip("/")
+    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    if not api_key:
+        raise KeyError("GEMINI_API_KEY (or GOOGLE_API_KEY) is not set")
+    body: dict = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"maxOutputTokens": max(max_tokens, THINKING_FLOOR)},
+    }
+    if system:
+        body["system_instruction"] = {"parts": [{"text": system}]}
+    req = urllib.request.Request(
+        f"{base}/v1beta/models/{model}:generateContent",
+        data=json.dumps(body).encode(),
+        method="POST",
+        headers={"x-goog-api-key": api_key, "content-type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", "replace")[:1200]
+        raise RuntimeError(f"Gemini HTTP {exc.code}: {err_body}") from exc
+    candidates = data.get("candidates") or []
+    parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
+    text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+    usage_meta = data.get("usageMetadata") or {}
+    tin = int(usage_meta.get("promptTokenCount", 0) or 0)
+    tout = int(usage_meta.get("candidatesTokenCount", 0) or 0) + int(usage_meta.get("thoughtsTokenCount", 0) or 0)
+    if not text and candidates and candidates[0].get("finishReason") == "MAX_TOKENS":
+        raise RuntimeError(f"Gemini hit MAX_TOKENS before producing text (usage={usage_meta})")
+    return text, tin, tout
+
+
 # Tests replace this with a function (system, prompt) -> str.
 STUB: Callable[[str, str], str] = lambda system, prompt: "STUB"
 
@@ -221,7 +257,7 @@ def _stub(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, i
     return text, approx_tokens(system + prompt), approx_tokens(text)
 
 
-_PROVIDERS = {"anthropic": _anthropic, "bedrock": _bedrock, "openai": _openai,
+_PROVIDERS = {"anthropic": _anthropic, "bedrock": _bedrock, "gemini": _gemini, "openai": _openai,
               "claude-cli": _claude_cli, "codex-cli": _codex_cli, "stub": _stub}
 
 
@@ -248,15 +284,23 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
 
     fn = _PROVIDERS[provider]
     t0 = time.time()
-    for attempt in range(4):
+    max_attempts = 6 if provider != "stub" else 1
+    for attempt in range(max_attempts):
         try:
             text, tin, tout = fn(model, system, prompt, max_tokens)
             break
         except Exception as exc:  # retry transient errors with backoff
-            if attempt == 3 or provider == "stub":
+            if attempt == max_attempts - 1 or provider == "stub":
                 raise
-            wait = 2 ** attempt * 3
-            print(f"  [llm] {type(exc).__name__}: {str(exc)[:120]} -> retry in {wait}s")
+            msg = str(exc)
+            m = re.search(r"retry in\s+(\d+(?:\.\d+)?)s", msg, re.I)
+            if m:
+                wait = min(70, int(float(m.group(1))) + 2)
+            elif "429" in msg:
+                wait = min(65, 10 * (attempt + 1))
+            else:
+                wait = 2 ** attempt * 3
+            print(f"  [llm] {type(exc).__name__}: {msg[:120]} -> retry in {wait}s")
             time.sleep(wait)
     sec = time.time() - t0
     u.seconds += sec

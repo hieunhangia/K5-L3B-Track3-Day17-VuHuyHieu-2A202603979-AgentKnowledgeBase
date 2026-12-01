@@ -32,6 +32,25 @@ def fixed_chunks(page: dict, size: int = 1200, overlap: int = 200) -> list[dict]
     return out
 
 
+def _split_blocks_outside_fences(body: str) -> list[str]:
+    """Split markdown body on blank lines, never splitting inside ``` code fences."""
+    blocks: list[str] = []
+    cur: list[str] = []
+    in_code = False
+    for line in body.splitlines():
+        if _FENCE.match(line):
+            in_code = not in_code
+        if not in_code and not line.strip():
+            if cur:
+                blocks.append("\n".join(cur))
+                cur = []
+        else:
+            cur.append(line)
+    if cur:
+        blocks.append("\n".join(cur))
+    return blocks
+
+
 def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
     """One chunk per section, text prefixed with its breadcrumb.
 
@@ -45,8 +64,54 @@ def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
         most ~max_chars, each piece keeping the same breadcrumb.
       * Chunk text = breadcrumb + "\\n\\n" + body. Use _chunk() to build the dict.
     """
-    # Part 2 — TODO: walk the lines, track the heading path, flush a chunk per section
-    raise NotImplementedError("TODO(Part 2): walk the lines, track the heading path, flush a chunk per section")
+    chunks: list[dict] = []
+    path: list[tuple[int, str]] = []
+    buf: list[str] = []
+    in_code = False
+
+    def flush() -> None:
+        body = "\n".join(buf).strip()
+        buf.clear()
+        if not body:
+            return
+        crumb = " > ".join([page["title"]] + [t for _, t in path])
+        prefix = f"{crumb}\n\n"
+        limit = max(200, max_chars - len(prefix))
+        if len(body) <= limit:
+            chunks.append(_chunk(page, len(chunks), crumb, prefix + body))
+            return
+        cur: list[str] = []
+        cur_len = 0
+        for block in _split_blocks_outside_fences(body):
+            sep = 2 if cur else 0
+            if cur and cur_len + sep + len(block) > limit:
+                chunks.append(_chunk(page, len(chunks), crumb, prefix + "\n\n".join(cur)))
+                cur = [block]
+                cur_len = len(block)
+            else:
+                cur.append(block)
+                cur_len += sep + len(block)
+        if cur:
+            chunks.append(_chunk(page, len(chunks), crumb, prefix + "\n\n".join(cur)))
+
+    for line in page["markdown"].splitlines():
+        if _FENCE.match(line):
+            in_code = not in_code
+            buf.append(line)
+            continue
+        if not in_code:
+            m = _HEADING.match(line)
+            if m:
+                flush()
+                level = len(m.group(1))
+                title = m.group(2).strip()
+                path = [(lvl, txt) for lvl, txt in path if lvl < level]
+                if level > 1:
+                    path.append((level, title))
+                continue
+        buf.append(line)
+    flush()
+    return chunks
 
 
 def _chunk(page: dict, i: int, breadcrumb: str, text: str) -> dict:
